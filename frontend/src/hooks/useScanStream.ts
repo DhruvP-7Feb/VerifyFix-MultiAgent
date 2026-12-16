@@ -135,15 +135,38 @@ export function useScanStream() {
       try {
         const data = JSON.parse(event.data);
         setState(prev => {
-          const updates = { ...prev };
+          const updates = { 
+            ...prev,
+            metrics: { ...prev.metrics }
+          };
           
           if (data.candidate_vulns) updates.metrics.candidates = data.candidate_vulns.length;
+          if (data.pruned_vulns_count !== undefined) updates.metrics.pruned = data.pruned_vulns_count;
           if (data.pruned_vulns) updates.metrics.pruned = data.pruned_vulns.length;
           if (data.retry_count !== undefined) updates.metrics.retries = data.retry_count;
           
+          if (data.docker_status) {
+            const secureCount = Object.values(data.docker_status).filter((v: unknown) => v === 'SECURE').length;
+            if (secureCount > 0) {
+              updates.metrics.pruned = secureCount;
+            }
+          }
+
           if (data.final_remediations) {
             updates.findings = data.final_remediations;
             updates.metrics.confirmed = data.final_remediations.length;
+            if (updates.metrics.candidates > 0) {
+              updates.metrics.pruned = Math.max(updates.metrics.pruned, updates.metrics.candidates - data.final_remediations.length);
+            }
+          }
+
+          if (data.summary) {
+            if (typeof data.summary.confirmed_vulnerabilities === 'number') {
+              updates.metrics.confirmed = data.summary.confirmed_vulnerabilities;
+            }
+            if (typeof data.summary.secure_findings === 'number') {
+              updates.metrics.pruned = Math.max(updates.metrics.pruned, data.summary.secure_findings);
+            }
           }
 
           // Full context fields from GitHub Ingest
