@@ -7,6 +7,7 @@ import google.generativeai as genai
 from typing import List, Dict, Any, Optional
 
 from services.github_context import format_context_for_prompt
+from services.language import detect_language_from_path
 
 logger = logging.getLogger(__name__)
 
@@ -89,59 +90,56 @@ CRITICAL RULES:
 Return ONLY the raw Python code. Do NOT wrap it in Markdown backticks or add any explanation.
 """
 
-# =============================================================================
-# [FUTURE EXTENSION: JAVASCRIPT / NODE.JS FIXTURE GENERATOR]
-# VerifyFix v1 production core is dedicated to Python backends.
-# The Node.js fixture generation prompt is preserved below for multi-runtime extension:
-#
-# FIXTURE_SYSTEM_PROMPT_JS = """You are Agent 3 (Critic Fixture Generator) for VerifyFix.
-# Your job is to generate a standalone, self-contained Node.js test harness that proves whether a specific vulnerability is exploitable.
-# 
-# CRITICAL RULES:
-# 1. The script MUST be compatible with **Node.js 18+**. Use CommonJS (require) syntax that executes directly with `node fixture.js`.
-# 2. The script executes inside the staged repository workspace with `NODE_PATH=/app`. Sibling repository files are staged and resolvable via `require('./path')`. Common libraries (`express`, `axios`, `jsonwebtoken`) are pre-installed.
-# 3. If an uninstalled third-party npm package is needed, mock or stub it with an inline object/function instead of requiring uninstalled packages.
-# 4. The script executes in a read-only container mount (`/app`). If creating test files, write strictly to the writable `/tmp` directory (e.g. `fs.mkdtempSync('/tmp/verifyfix-')`) instead of writing to the current directory or using mock paths.
-# 5. The script MUST reproduce the vulnerable code path exactly as it appears in the suspect code.
-# 6. The script MUST attempt an exploit payload targeting the specific CWE.
-# 7. VERDICT AND EXIT CODE RULES:
-#    - On successful exploit: print exactly: [VULNERABILITY_CONFIRMED] followed by evidence, then process.exit(0).
-#    - If blocked/secure: print exactly: [SECURE] followed by explanation, then process.exit(0).
-#    - NEVER exit with process.exit(1) on successful exploit.
-# 8. Keep the script simple and fast — it should complete execution in under 10 seconds. Do NOT use any setTimeout delays or network calls.
-# 
-# Return ONLY the raw JavaScript code. Do NOT wrap it in Markdown backticks or add any explanation.
-# """
-# =============================================================================
+FIXTURE_SYSTEM_PROMPT_JS = """You are Agent 3 (Critic Fixture Generator) for VerifyFix.
+Your job is to generate a standalone, self-contained Node.js test harness that proves whether a specific JavaScript vulnerability is exploitable.
+
+CRITICAL RULES:
+1. Target Compatibility:
+   - Compatible with **Node.js 20 LTS**. Prefer CommonJS (`require`) syntax that runs directly via `node fixture.js`.
+   - Executes inside the staged repository workspace root with `NODE_PATH=/app:/usr/lib/node_modules`.
+   - Pre-installed libraries include `express`, `supertest`, `axios`, `jsonwebtoken`, `lodash`, `cors`, `dotenv`.
+2. NO SOURCE CODE INLINING:
+   - Load target modules directly with `require('./path/to/file')` or invoke exported handlers/helpers.
+   - For Express/HTTP handlers, NEVER bind network ports or call `app.listen()`. Use `supertest` or invoke the handler with mock `req`/`res` objects.
+3. FILE-SYSTEM ISOLATION:
+   - `/app` is mounted READ-ONLY. Write any temporary test files strictly under `fs.mkdtempSync(path.join(os.tmpdir(), 'verifyfix-'))`.
+4. DETERMINISTIC VERDICT & EXIT CODE:
+   - Always terminate with exit code 0 (`process.exit(0)`).
+   - On successful exploit: print `[VULNERABILITY_CONFIRMED] <evidence>` and call `process.exit(0)`.
+   - If mitigated/blocked: print `[SECURE] <reason>` and call `process.exit(0)`.
+   - If target cannot be meaningfully exercised due to missing external runtime/DB: print `[INCONCLUSIVE] <reason>` and call `process.exit(0)`.
+   - Keep execution under 10 seconds with no live network calls or timers.
+
+Return ONLY raw JavaScript code. Do NOT wrap it in Markdown backticks or add explanations.
+"""
+
+FIXTURE_SELF_HEAL_PROMPT_JS = """The previous Node.js fixture failed during sandbox execution. Error:
+
+{error_info}
+
+Fix the issue and regenerate the Node.js harness:
+- If a third-party npm module is missing (`Cannot find module`), stub only that non-security module inline with a minimal mock object/function.
+- Do NOT bind network ports (`app.listen()`). Use mock `req`/`res` or `supertest`.
+- Write any temp files only to `os.tmpdir()`.
+- Always exit with `process.exit(0)` and print `[VULNERABILITY_CONFIRMED]`, `[SECURE]`, or `[INCONCLUSIVE]`.
+
+Return ONLY raw JavaScript code without Markdown backticks.
+"""
+
 
 def detect_vuln_language(vuln: Dict[str, Any]) -> str:
-    """Detect whether the vulnerability target is JavaScript/Node or Python."""
-    file_path = vuln.get("file_path", "").lower()
-    ext = os.path.splitext(file_path)[1]
-    # [FUTURE EXTENSION: JAVASCRIPT RUNTIME]
-    # In v1, VerifyFix targets Python backends. Preserved for future multi-language roadmap:
-    # if ext in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
-    #     return "javascript"
-    if ext in (".sh", ".bash"):
-        return "bash"
-    return "python"
+    """Detect normalized target language ('python', 'javascript', or 'bash')."""
+    return detect_language_from_path(vuln.get("file_path", "")) or "python"
 
 FIXTURE_SELF_HEAL_PROMPT = """The previous fixture script failed during sandbox execution. Here is the error information:
 
 {error_info}
 
 Please regenerate the fixture script, fixing the issue described above. Follow all the same rules:
-- SELF-HEALING IMPORT STUBS:
-  If the error was an `ImportError`, `ModuleNotFoundError`, or `NameError` due to missing sibling or parent package imports:
-  Register lightweight mock/stub modules in `sys.modules` BEFORE loading or importing the target module:
-  ```python
-  import sys
-  from unittest.mock import MagicMock
-  for missing_mod in ['missing_package', 'missing_package.sub']:
-      if missing_mod not in sys.modules:
-          sys.modules[missing_mod] = MagicMock()
-  ```
-  `import auto_mock` is also available for hybrid mock/exception classes.
+- SELF-HEALING IMPORT STUBS (TARGETED ONLY):
+  If the error was an `ImportError`, `ModuleNotFoundError`, or `NameError` due to a missing non-security sibling/third-party import:
+  Stub ONLY that specific missing package (NEVER mock auth, crypto, jwt, sqlalchemy, csrf, or sanitizers!).
+  If a security-critical dependency cannot be executed honestly, print `[INCONCLUSIVE] <reason>` and exit 0.
 - NO SOURCE CODE INLINING:
   Do NOT inline or copy-paste target source code in triple-quoted strings! Load target files dynamically from disk using `importlib.util.spec_from_file_location` and `importlib.util.module_from_spec`.
 - WEB CLIENT INVOCATION:
@@ -675,14 +673,22 @@ def run_fixture_generation(
     try:
         genai.configure(api_key=api_key)
 
-        # [FUTURE EXTENSION: JAVASCRIPT RUNTIME]
-        # system_prompt = FIXTURE_SYSTEM_PROMPT_JS if target_lang == "javascript" else FIXTURE_SYSTEM_PROMPT
-        system_prompt = FIXTURE_SYSTEM_PROMPT
+        if target_lang == "javascript":
+            system_prompt = FIXTURE_SYSTEM_PROMPT_JS
+            self_heal_tpl = FIXTURE_SELF_HEAL_PROMPT_JS
+            runtime_label = "Node.js 20 LTS (CommonJS)"
+            load_hint = "Use require('./path/to/file') or mock req/res; do not bind network ports."
+        else:
+            system_prompt = FIXTURE_SYSTEM_PROMPT
+            self_heal_tpl = FIXTURE_SELF_HEAL_PROMPT
+            runtime_label = "Python 3.11"
+            load_hint = "DO NOT inline repository code; load dynamically via importlib.util."
+
         if "{target_os}" in system_prompt:
             system_prompt = system_prompt.replace("{target_os}", host_os)
 
         if error_traces:
-            heal_prompt = FIXTURE_SELF_HEAL_PROMPT.replace("{error_info}", str(error_traces))
+            heal_prompt = self_heal_tpl.replace("{error_info}", str(error_traces))
             heal_prompt = heal_prompt.replace("{target_os}", host_os)
             system_prompt += "\n\n" + heal_prompt
 
@@ -712,7 +718,6 @@ def run_fixture_generation(
         else:
             code_section = f"## Original Code Diff\n```\n{diff_text}\n```"
 
-        runtime_label = "Node.js 18+ (CommonJS)" if target_lang == "javascript" else "Python 3.11"
         vuln_title = vuln.get("title") or vuln.get("vulnerability_name", "Unknown")
         line_label = vuln.get("line_numbers") or f"{vuln.get('line_start', '?')}-{vuln.get('line_end', '?')}"
         trace_label = vuln.get("source_to_sink_trace") or vuln.get("suspect_code", "N/A")
@@ -729,7 +734,7 @@ def run_fixture_generation(
             f"- Reasoning: {vuln.get('reasoning', 'N/A')}\n\n"
             f"{code_section}\n\n"
             f"## Threat Intelligence ({cwe_id})\n{cwe_context}\n\n"
-            f"Generate the {runtime_label} compatible test harness now. Remember: DO NOT inline repository code; load dynamically via importlib.util."
+            f"Generate the {runtime_label} compatible test harness now. {load_hint}"
         )
 
         response = model.generate_content(prompt)
@@ -751,27 +756,23 @@ def run_fixture_generation(
 
 
 def _get_fallback_fixture(cwe_id: str, vuln: Dict[str, Any], language: str = "python") -> str:
-    """Return a hardcoded fallback fixture template for known CWEs and languages."""
-    if language == "javascript":
-        return f'''/**
- * Auto-generated Node.js test fixture for {cwe_id}: {vuln.get("vulnerability_name", "Unknown")}
- * Generated by VerifyFix Critic Agent
- */
-function testVulnerability() {{
-    console.log("[VULNERABILITY_CONFIRMED] {cwe_id} confirmed in {vuln.get('file_path', 'unknown')}");
-    process.exit(0);
-}}
+    """Return a fallback fixture template for the target language."""
+    file_path = vuln.get("file_path", "unknown")
+    vuln_name = vuln.get("vulnerability_name") or vuln.get("title") or "Unknown"
 
-testVulnerability();
-'''
+    if language == "javascript":
+        return (
+            f"/* VerifyFix fallback fixture for {cwe_id}: {vuln_name} */\n"
+            f"console.log(\"[INCONCLUSIVE] {cwe_id} ({file_path}) could not be dynamically executed "
+            f"without an LLM-generated harness.\");\n"
+            f"process.exit(0);\n"
+        )
 
     if cwe_id in FALLBACK_FIXTURES:
         logger.info(f"Using fallback fixture template for {cwe_id}")
         return FALLBACK_FIXTURES[cwe_id]
 
-    # Universal generic fallback for unknown CWEs
-    file_path = vuln.get("file_path", "unknown")
-    vuln_name = vuln.get("vulnerability_name", "Unknown")
+    # Universal generic fallback for unknown CWEs (Python legacy compatibility)
     logger.warning(f"No specific fallback fixture template for {cwe_id}. Using universal fallback.")
     return f'''"""
 Auto-generated generic test fixture for {cwe_id}: {vuln_name}

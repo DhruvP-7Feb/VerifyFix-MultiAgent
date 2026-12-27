@@ -28,6 +28,7 @@ CRITICAL DISCOVERY RULES:
    - Input Boundary, Type & Finiteness Validation: Improper Input Validation (CWE-20), Type Confusion (CWE-843), Log Injection (CWE-117), Integer Overflow/Truncation (CWE-190).
    - Memory & Algorithmic Resource Exhaustion: Regular Expression DoS (ReDoS / CWE-1333), Uncontrolled Resource Consumption (CWE-400), Allocation of Resources Without Limits (CWE-770), Infinite Loop/Recursion (CWE-835 / CWE-674), Unbounded Multipart/Stream Chunk parsing without max length limits.
    - Cross-Site Scripting (XSS / CWE-79): Reflected, Stored, or Template-based XSS where unescaped user input reaches HTML/response sinks.
+   - JavaScript / Node.js Specific: Prototype Pollution (CWE-1321 via Object.assign/merge/__proto__), NoSQL Injection (CWE-943), Command Injection (CWE-78 via child_process.exec/spawn with shell:true), Code Injection (CWE-94 via eval/new Function/vm), JWT signature/algorithm flaws (CWE-347).
 
 3. Specific Leaf/Child MITRE CWE Identifiers:
    - Assign the most specific leaf/child MITRE CWE identifier supported by the code mechanism rather than a broad parent category whenever a narrower CWE applies:

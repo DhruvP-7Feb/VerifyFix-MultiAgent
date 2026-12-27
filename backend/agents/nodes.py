@@ -26,6 +26,7 @@ from agents.discovery import run_discovery_agent
 from agents.critic import run_triage_pruning, run_fixture_generation
 from sandbox.runner import run_fixture
 from services.github_context import build_full_context, format_context_for_prompt
+from services.language import detect_language_from_path
 
 logger = logging.getLogger("verifyfix.nodes")
 
@@ -84,10 +85,13 @@ def node_github_ingest(state: VerifyFixState) -> Generator[Dict[str, Any], None,
     time.sleep(0.5)
 
     github_token = state.get("github_token", "")
+    is_demo = (
+        state["repo_owner"] in ("verifyfix-demo", "lifecycle-test")
+        or state["repo_name"] in ("vulnerable-flask-auth", "vuln-app")
+    )
 
     # If no diff was provided, try to fetch the latest commit diff for real repos
     if not state.get("target_diff"):
-        is_demo = (state["repo_owner"] in ("verifyfix-demo", "lifecycle-test")) or (state["repo_name"] in ("vulnerable-flask-auth", "vuln-app"))
         if github_token and not is_demo:
             compare_str = f"main~1...main" if state['branch_name'] == "main" else f"main...{state['branch_name']}"
             yield _emit_log(f"[GitHub Ingest] Fetching branch diff ({compare_str}) for {state['repo_owner']}/{state['repo_name']}...")
@@ -331,14 +335,27 @@ def node_critic(state: VerifyFixState) -> Generator[Dict[str, Any], None, Verify
     error_traces = state.get("harness_error_traces", {})
 
     if is_retry and error_traces:
-        yield _emit_log(f"[Critic Agent] Incorporating error traces from previous run into fixture regeneration")
+        yield _emit_log("[Critic Agent] Incorporating error traces from previous run into fixture regeneration")
 
-    generated_fixtures = {}
-    fixture_languages = state.get("fixture_languages", {})
+    pending_retry_keys = set(state.get("pending_retry_keys") or []) if is_retry else set()
+    generated_fixtures = dict(state.get("generated_fixtures") or {}) if is_retry else {}
+    fixture_languages = dict(state.get("fixture_languages") or {})
+
+    if is_retry and pending_retry_keys:
+        yield _emit_log(
+            f"[Critic Agent] Selective retry — regenerating {len(pending_retry_keys)} failed fixture(s): "
+            f"{', '.join(sorted(pending_retry_keys))}"
+        )
+
+    regenerated_count = 0
     for vuln in vulns_to_process:
         cwe_id = vuln.get("cwe_id", "UNKNOWN")
         vuln_name = vuln.get("vulnerability_name", "Unknown")
         fixture_key = f"{cwe_id}_{vuln_name.replace(' ', '_').lower()}"
+
+        # On selective retry, skip fixtures that already passed sandbox validation
+        if is_retry and pending_retry_keys and fixture_key not in pending_retry_keys:
+            continue
 
         # Get error trace for this specific fixture if on retry
         fixture_error = error_traces.get(fixture_key)
@@ -355,22 +372,23 @@ def node_critic(state: VerifyFixState) -> Generator[Dict[str, Any], None, Verify
             retry_count=state.get("retry_count", 0),
         )
         generated_fixtures[fixture_key] = fixture_code
+        regenerated_count += 1
         file_path = vuln.get("file_path", "")
-        if file_path.endswith((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")):
-            fixture_languages[fixture_key] = "javascript"
-        elif file_path.endswith((".sh", ".bash")):
-            fixture_languages[fixture_key] = "bash"
-        else:
-            fixture_languages[fixture_key] = "python"
+        fixture_languages[fixture_key] = detect_language_from_path(file_path) or "python"
 
     state["generated_fixtures"] = generated_fixtures
     state["fixture_languages"] = fixture_languages
-    state["logs"].append(f"[Critic Agent] Generated {len(generated_fixtures)} test fixture(s)")
+    state["logs"].append(f"[Critic Agent] Generated {regenerated_count} test fixture(s)")
 
-    yield _emit_log(f"[Critic Agent] Generated {len(generated_fixtures)} test fixture(s) for sandbox execution")
+    yield _emit_log(
+        f"[Critic Agent] Ready with {len(generated_fixtures)} fixture(s) "
+        f"({regenerated_count} generated this pass)"
+    )
+    pruned_count = max(0, len(state.get("candidate_vulns", [])) - len(state.get("pruned_vulns", [])))
     yield _emit_state_delta({
         "execution_step": step,
-        "pruned_vulns_count": len(state.get("pruned_vulns", [])),
+        "pruned_vulns_count": pruned_count,
+        "kept_vulns_count": len(state.get("pruned_vulns", [])),
         "generated_fixtures_count": len(generated_fixtures),
     })
     yield _emit_node_update(step, "completed")
@@ -399,27 +417,62 @@ def node_sandbox(state: VerifyFixState) -> Generator[Dict[str, Any], None, Verif
     workspace_files.update(state.get("full_files", {}))
     workspace_files.update(state.get("dependency_files", {}))
 
+    pending_retry_keys = set(state.get("pending_retry_keys") or [])
+    if pending_retry_keys:
+        yield _emit_log(
+            f"[Sandbox] Selective retry — executing {len(pending_retry_keys)} failed fixture(s): "
+            f"{', '.join(sorted(pending_retry_keys))}"
+        )
+
+    mock_allowlist_map = state.setdefault("mock_allowlist", {})
+    mocked_modules_map = state.setdefault("mocked_modules", {})
+
     for fixture_name, fixture_code in state.get("generated_fixtures", {}).items():
+        if pending_retry_keys and fixture_name not in pending_retry_keys:
+            continue
         yield _emit_log(f"[Sandbox] Executing fixture: {fixture_name}")
 
-        # Run the fixture in the sandbox (Docker or subprocess) with staged workspace
+        # Run with targeted allowlist (empty list on first run -> real deps only;
+        # populated with non-security missing modules discovered on HARNESS_ERROR)
         fixture_lang = state.get("fixture_languages", {}).get(fixture_name)
+        current_allowlist = list(mock_allowlist_map.get(fixture_name) or [])
         result = run_fixture(
             fixture_name,
             fixture_code,
             language=fixture_lang,
             workspace_files=workspace_files,
+            mock_allowlist=current_allowlist,
         )
 
         verdict = result["verdict"]
         state["docker_status"][fixture_name] = verdict
+        fixture_stdout_map = state.setdefault("fixture_stdout", {})
+        raw_stdout = (result.get("stdout") or "").strip()
+        used_mocks = list(result.get("mocked_modules") or [])
+        if used_mocks:
+            mocked_modules_map[fixture_name] = used_mocks
+            yield _emit_log(
+                f"[Sandbox] Transparency: mocked non-security dep(s) for '{fixture_name}': "
+                f"{', '.join(used_mocks)}"
+            )
 
         # Store error traces for HARNESS_ERROR (crash or timeout)
         if verdict == "HARNESS_ERROR":
+            fixture_stdout_map.pop(fixture_name, None)
             error_info = result.get("stderr", "Unknown error")
             if result.get("timed_out"):
                 error_info = result["stderr"]  # Already formatted with timeout message
             state["harness_error_traces"][fixture_name] = error_info
+
+            missing_mods = list(result.get("missing_modules") or [])
+            if missing_mods:
+                merged = sorted(set(current_allowlist) | set(missing_mods))
+                mock_allowlist_map[fixture_name] = merged
+                yield _emit_log(
+                    f"[Sandbox] Queued targeted stub allowlist for '{fixture_name}': "
+                    f"{', '.join(missing_mods)}"
+                )
+
             yield _emit_log(f"[Sandbox] Fixture '{fixture_name}' FAILED: {verdict}")
             if error_info:
                 last_err = error_info.strip().splitlines()[-1] if error_info.strip().splitlines() else error_info[:120]
@@ -427,23 +480,31 @@ def node_sandbox(state: VerifyFixState) -> Generator[Dict[str, Any], None, Verif
             if result.get("timed_out"):
                 yield _emit_log(f"[Sandbox] Fixture '{fixture_name}' timed out — will retry with simpler fixture")
             else:
-                yield _emit_log(f"[Sandbox] Error trace captured for self-healing retry")
+                yield _emit_log("[Sandbox] Error trace captured for self-healing retry")
         else:
-            # Clear any previous error traces on success
+            # Clear any previous error traces on success and preserve stdout proof
             state["harness_error_traces"].pop(fixture_name, None)
+            fixture_stdout_map[fixture_name] = raw_stdout[:8000]
             yield _emit_log(f"[Sandbox] Fixture '{fixture_name}' verdict: {verdict}")
 
         # Log stdout preview
-        stdout_preview = result.get("stdout", "").strip()
+        stdout_preview = raw_stdout
         if stdout_preview:
             preview = stdout_preview[:200] + "..." if len(stdout_preview) > 200 else stdout_preview
             yield _emit_log(f"[Sandbox] Output: {preview}")
 
+    # Track only fixtures that still need self-healing on the next cycle
+    state["pending_retry_keys"] = sorted(
+        name for name, status in state.get("docker_status", {}).items()
+        if status == "HARNESS_ERROR"
+    )
     state["logs"].append(f"[Sandbox] Execution complete — verdicts: {dict(state['docker_status'])}")
 
     yield _emit_state_delta({
         "execution_step": step,
         "docker_status": state["docker_status"],
+        "pending_retry_keys": state["pending_retry_keys"],
+        "mocked_modules": state.get("mocked_modules", {}),
     })
     yield _emit_node_update(step, "completed")
 
@@ -498,13 +559,12 @@ def node_remediation(state: VerifyFixState) -> Generator[Dict[str, Any], None, V
             # Fallback if somehow name doesn't match
             matching_vuln = {"cwe_id": fixture_name.split("_")[0], "vulnerability_name": fixture_name}
             
-        # Get execution proof
-        # Since it succeeded, we might just have the summary. Let's create a proof string.
-        # Ideally we store full stdout for success in a dict, but for now we'll format it.
-        # Wait, the prompt says "Here is the exact sandbox execution output proving the exploit". 
-        # Actually in Phase 4 `runner.py` didn't store success output in state, but the test passed. 
-        # For simplicity, we just pass a summary.
-        execution_proof = f"[{fixture_name}] successfully executed and triggered the exploit in the sandbox."
+        # Use captured sandbox stdout as exploit proof when available
+        captured_stdout = state.get("fixture_stdout", {}).get(fixture_name, "").strip()
+        if captured_stdout:
+            execution_proof = captured_stdout
+        else:
+            execution_proof = f"[{fixture_name}] successfully executed and triggered the exploit in the sandbox."
         
         yield _emit_log(f"[Senior Analyst] Analyzing root cause and generating patch for {fixture_name}...")
         
@@ -515,6 +575,14 @@ def node_remediation(state: VerifyFixState) -> Generator[Dict[str, Any], None, V
             execution_proof=execution_proof,
             full_files=full_files,
         )
+        remediation.setdefault(
+            "language",
+            state.get("fixture_languages", {}).get(fixture_name)
+            or detect_language_from_path(matching_vuln.get("file_path", "")),
+        )
+        used_mocks = state.get("mocked_modules", {}).get(fixture_name) or []
+        if used_mocks:
+            remediation["mocked_modules"] = list(used_mocks)
         final_remediations.append(remediation)
 
     state["final_remediations"] = final_remediations

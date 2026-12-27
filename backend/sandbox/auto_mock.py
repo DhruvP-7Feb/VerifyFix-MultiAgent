@@ -22,14 +22,108 @@ arbitrary Python repositories:
      files to a synthetic parent package namespace.
 """
 
+import atexit
 import sys
 import os
 import types
-import inspect
 import dis
 import importlib.util
-from unittest.mock import MagicMock
-from typing import Optional, Any
+from typing import Optional, Any, List, Set
+
+# ---------------------------------------------------------------------------
+# Security-critical packages that must NEVER be auto-mocked
+# (mocking them silently can mask real mitigations or fabricate exploits)
+# ---------------------------------------------------------------------------
+
+SECURITY_SENSITIVE_MODULES: Set[str] = {
+    "auth",
+    "oauth",
+    "oauthlib",
+    "jwt",
+    "jose",
+    "pyjwt",
+    "cryptography",
+    "crypto",
+    "bcrypt",
+    "argon2",
+    "passlib",
+    "itsdangerous",
+    "hashlib",
+    "hmac",
+    "secrets",
+    "ssl",
+    "tls",
+    "sqlalchemy",
+    "psycopg",
+    "psycopg2",
+    "pymongo",
+    "sqlite3",
+    "csrf",
+    "bleach",
+    "nh3",
+    "markupsafe",
+    "html",
+    "flask",
+    "django",
+    "fastapi",
+    "starlette",
+    "werkzeug",
+    "jinja2",
+    "requests",
+    "httpx",
+    "urllib",
+    "urllib3",
+}
+
+_mocked_modules: List[str] = []
+_mocked_seen: Set[str] = set()
+_exit_reported: bool = False
+
+
+def is_security_sensitive_module(fullname: str) -> bool:
+    """Return True if a module name touches auth, crypto, DB, or sanitization."""
+    parts = [p.lower() for p in (fullname or "").split(".") if p]
+    return any(p in SECURITY_SENSITIVE_MODULES for p in parts)
+
+
+def _record_mocked_module(fullname: str) -> None:
+    top = (fullname or "").split(".")[0]
+    if top and top not in _mocked_seen:
+        _mocked_seen.add(top)
+        _mocked_modules.append(top)
+
+
+def get_mocked_modules() -> List[str]:
+    """Return ordered list of top-level modules intercepted by auto_mock."""
+    return list(_mocked_modules)
+
+
+def clear_mocked_modules() -> None:
+    """Reset recorded mocked modules (used in tests)."""
+    _mocked_modules.clear()
+    _mocked_seen.clear()
+
+
+def _parse_env_allowlist() -> Optional[Set[str]]:
+    raw = os.environ.get("VERIFYFIX_MOCK_ALLOWLIST")
+    if raw is None:
+        return None
+    items = {part.strip().split(".")[0] for part in raw.split(",") if part.strip()}
+    return items
+
+
+def _emit_mocked_modules_marker() -> None:
+    global _exit_reported
+    if _exit_reported or not _mocked_modules:
+        return
+    _exit_reported = True
+    try:
+        print(f"[VERIFYFIX_MOCKED_MODULES] {','.join(_mocked_modules)}", flush=True)
+    except Exception:
+        pass
+
+
+atexit.register(_emit_mocked_modules_marker)
 
 
 # ---------------------------------------------------------------------------
@@ -91,7 +185,7 @@ class _HybridMockMeta(type):
         return 0
 
     def __bool__(cls):
-        return True
+        return False
 
     def __contains__(cls, item):
         return False
@@ -139,10 +233,10 @@ class _HybridMockMeta(type):
         return []
 
     def __eq__(cls, other):
-        return True
+        return cls is other
 
     def __ne__(cls, other):
-        return False
+        return cls is not other
 
 
 def create_hybrid_mock(name: str = "HybridMock") -> Any:
@@ -198,7 +292,7 @@ def create_hybrid_mock(name: str = "HybridMock") -> Any:
         "__setitem__": lambda self, key, value: None,
         "__delitem__": lambda self, key: None,
         "__len__": lambda self: 0,
-        "__bool__": lambda self: True,
+        "__bool__": lambda self: False,
         "__int__": lambda self: 0,
         "__float__": lambda self: 0.0,
         "__str__": lambda self: f"Mock_{name}",
@@ -206,8 +300,8 @@ def create_hybrid_mock(name: str = "HybridMock") -> Any:
         "__contains__": lambda self, item: False,
         "__fspath__": lambda self: f"/tmp/mock_{name}",
         "__hash__": lambda self: hash(name),
-        "__eq__": lambda self, other: True,
-        "__ne__": lambda self, other: False,
+        "__eq__": lambda self, other: self is other,
+        "__ne__": lambda self, other: self is not other,
         "__add__": lambda self, o: self,
         "__radd__": lambda self, o: o,
         "__sub__": lambda self, o: self,
@@ -261,25 +355,45 @@ class HybridMockModule(types.ModuleType):
 # ---------------------------------------------------------------------------
 
 class AutoMockFinder:
-    """Intercepts unresolvable module imports and serves a HybridMockModule."""
+    """
+    Intercepts unresolvable non-security module imports and serves a HybridMockModule.
 
-    def __init__(self):
+    Safety guarantees (Phase E):
+    - Never intercepts Python built-ins or security-sensitive packages.
+    - When ``VERIFYFIX_MOCK_ALLOWLIST`` (or explicit ``allowlist``) is set, ONLY
+      intercepts modules explicitly listed there.
+    - Records every mocked top-level module for transparency reporting.
+    """
+
+    def __init__(self, allowlist: Optional[Set[str]] = None):
         self._disabled = False
+        self._allowlist = allowlist
+
+    def _effective_allowlist(self) -> Optional[Set[str]]:
+        if self._allowlist is not None:
+            return self._allowlist
+        return _parse_env_allowlist()
 
     def find_spec(self, fullname: str, path: Optional[Any], target: Optional[Any] = None):
         if self._disabled:
             return None
 
-        # Do not intercept Python built-ins
         top_name = fullname.split(".")[0]
         if top_name in sys.builtin_module_names:
             return None
 
-        # If already loaded in sys.modules, let Python use it
         if fullname in sys.modules:
             return None
 
-        # Return a spec that creates a HybridMockModule
+        # Never silently replace security-critical libraries
+        if is_security_sensitive_module(fullname):
+            return None
+
+        allowlist = self._effective_allowlist()
+        if allowlist is not None and top_name not in allowlist:
+            return None
+
+        _record_mocked_module(fullname)
         loader = AutoMockLoader(fullname)
         return importlib.util.spec_from_loader(fullname, loader)
 
@@ -300,13 +414,15 @@ class AutoMockLoader:
 _finder_instance: Optional[AutoMockFinder] = None
 
 
-def enable_auto_mock() -> AutoMockFinder:
+def enable_auto_mock(allowlist: Optional[Set[str]] = None) -> AutoMockFinder:
     """Installs the AutoMockFinder hook into sys.meta_path if not already present."""
     global _finder_instance
     if _finder_instance is None:
-        _finder_instance = AutoMockFinder()
+        _finder_instance = AutoMockFinder(allowlist=allowlist)
         # Insert at the end of sys.meta_path so real modules load first!
         sys.meta_path.append(_finder_instance)
+    elif allowlist is not None:
+        _finder_instance._allowlist = allowlist
     return _finder_instance
 
 

@@ -349,29 +349,33 @@ class TestSandboxExecution:
 
     def test_auto_mock_exception_and_types(self):
         """Should allow catching missing exceptions and checking isinstance without TypeError."""
-        from sandbox.auto_mock import create_hybrid_mock
+        from sandbox.auto_mock import create_hybrid_mock, disable_auto_mock
 
-        # 1. Catching dynamic exception in try/except
-        CustomError = create_hybrid_mock("MissingCustomError")
-        caught = False
         try:
-            raise CustomError("test error")
-        except CustomError:
-            caught = True
-        assert caught is True
+            # 1. Catching dynamic exception in try/except
+            CustomError = create_hybrid_mock("MissingCustomError")
+            caught = False
+            try:
+                raise CustomError("test error")
+            except CustomError:
+                caught = True
+            assert caught is True
 
-        # 2. isinstance check against dynamic type
-        ClientType = create_hybrid_mock("MissingClientType")
-        inst = ClientType()
-        assert isinstance(inst, ClientType)
+            # 2. isinstance check against dynamic type
+            ClientType = create_hybrid_mock("MissingClientType")
+            inst = ClientType()
+            assert isinstance(inst, ClientType)
 
-        # 3. Decorator passthrough
-        dec = create_hybrid_mock("missing_decorator")
-        @dec(param="test")
-        def sample_func():
-            return 42
+            # 3. Decorator passthrough
+            dec = create_hybrid_mock("missing_decorator")
 
-        assert sample_func() == 42
+            @dec(param="test")
+            def sample_func():
+                return 42
+
+            assert sample_func() == 42
+        finally:
+            disable_auto_mock()
 
 
 # ===========================================================================

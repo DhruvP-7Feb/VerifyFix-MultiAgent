@@ -1,53 +1,59 @@
 """
-VerifyFix Sandbox Execution Runner
-====================================
+VerifyFix Sandbox Execution Runner (Python + JavaScript — Phase E)
+===================================================================
 
-Dual-mode, multi-runtime execution harness for running AI-generated test fixtures
-in an isolated environment.
-
-Supported Runtimes:
-  - Python (.py)       -> Python 3.11 runtime
-  - JavaScript (.js)   -> Node.js 20 LTS runtime
+Dual-mode, multi-runtime execution harness supporting:
+  - Python (.py)       -> Python 3.11 + tiered auto_mock (`verifyfix-sandbox-py:latest`)
+  - JavaScript (.js)   -> Node.js 20 LTS + targeted auto_mock_js.cjs (`verifyfix-sandbox-js:latest`)
   - Bash (.sh)         -> Bash shell runtime
 
-Mode 1: Docker container (network-isolated, resource-capped)
-        Prefers unified 'verifyfix-sandbox:latest' image containing Python + Node.js + Bash.
-        Falls back to runtime-specific images ('python:3.11-slim', 'node:20-alpine') if needed.
-Mode 2: Restricted subprocess (fallback when Docker daemon is unavailable)
-
-Both crashes and timeouts are treated as HARNESS_ERROR to trigger
-the self-healing retry loop in the DAG.
+Phase E Tiered Dependency Strategy:
+  1. Pre-installed real frameworks inside the sandbox image.
+  2. Targeted, allowlist-scoped stubbing (`mock_allowlist`) ONLY for missing
+     non-security dependencies discovered from previous HARNESS_ERROR traces.
+  3. Honest `INCONCLUSIVE` verdict when a target cannot be executed honestly.
 """
 
-import os
-import sys
 import logging
+import os
+import re
+import shutil
 import subprocess
 import tempfile
-import shutil
-from typing import Dict, Any, Optional
+import uuid
+from typing import Any, Dict, List, Optional, Tuple
+
+from config import config
+from sandbox.auto_mock import is_security_sensitive_module
+from services.language import detect_language, get_runtime_spec
 
 logger = logging.getLogger(__name__)
 
-# Timeout settings (generous — only retry on real errors, not slow scripts)
 DOCKER_TIMEOUT_SECONDS = 60
 PROCESS_TIMEOUT_SECONDS = 30
 
-# Docker images
-SANDBOX_IMAGE_UNIFIED = "verifyfix-sandbox:latest"
 PYTHON_FALLBACK_IMAGE = "python:3.11-slim"
-NODE_FALLBACK_IMAGE = "node:20-alpine"
+NODE_FALLBACK_IMAGE = "node:20-slim"
 BASH_FALLBACK_IMAGE = "bash:latest"
 
-# Environment variables to strip from subprocess execution
+MOCK_MARKER_PREFIX = "[VERIFYFIX_MOCKED_MODULES]"
+
+SECURITY_SENSITIVE_JS_PACKAGES = {
+    "jsonwebtoken", "jose", "bcrypt", "bcryptjs", "argon2", "crypto", "node:crypto",
+    "helmet", "csurf", "csrf", "dompurify", "validator", "escape-html", "sanitize-html",
+    "express", "fastify", "koa", "pg", "mysql", "mysql2", "mongoose", "mongodb",
+    "sequelize", "prisma", "@prisma/client", "sqlite3", "better-sqlite3", "axios", "node-fetch",
+}
+
 SENSITIVE_ENV_VARS = [
     "GEMINI_API_KEY",
     "GITHUB_TOKEN",
-    "MONGO_URI",
+    "DATABASE_URL",
     "FLASK_SECRET_KEY",
     "FLASK_DEBUG",
-    "DATABASE_URL",
     "SECRET_KEY",
+    "JWT_SECRET_KEY",
+    "TOKEN_ENCRYPTION_KEY",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
 ]
@@ -58,92 +64,99 @@ def detect_runtime(
     file_path: Optional[str] = None,
     code: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """Detect normalized runtime language and return execution parameters."""
+    selected = detect_language(language=language, file_path=file_path, code=code)
+    return get_runtime_spec(selected)
+
+
+def extract_missing_modules(stderr: str, language: str = "python") -> List[str]:
     """
-    Detect the runtime language ('python', 'javascript', or 'bash') and return
-    associated execution parameters.
+    Parse missing third-party package names from execution stderr, excluding
+    security-sensitive libraries so they are never silently stubbed.
     """
-    selected_lang = "python"
+    if not stderr:
+        return []
 
-    if language:
-        lang_clean = language.lower().strip()
-        # [FUTURE EXTENSION: JAVASCRIPT RUNTIME]
-        # if lang_clean in ("js", "javascript", "node", "nodejs", "typescript", "ts"):
-        #     selected_lang = "javascript"
-        # elif lang_clean in ("sh", "bash", "shell"):
-        if lang_clean in ("sh", "bash", "shell"):
-            selected_lang = "bash"
-        elif lang_clean in ("py", "python", "python3"):
-            selected_lang = "python"
+    found: List[str] = []
+    seen = set()
 
-    elif file_path:
-        ext = os.path.splitext(file_path)[1].lower()
-        # [FUTURE EXTENSION: JAVASCRIPT RUNTIME]
-        # if ext in (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"):
-        #     selected_lang = "javascript"
-        # elif ext in (".sh", ".bash"):
-        if ext in (".sh", ".bash"):
-            selected_lang = "bash"
-        elif ext in (".py", ".pyw"):
-            selected_lang = "python"
-
-    elif code:
-        # [FUTURE EXTENSION: JAVASCRIPT RUNTIME]
-        # js_indicators = ["const ", "let ", "var ", "require(", "console.log(", "process.exit(", "=>"]
-        py_indicators = ["def ", "import ", "from ", "print(", "__name__", "sys.exit("]
-        # js_count = sum(1 for ind in js_indicators if ind in code)
-        py_count = sum(1 for ind in py_indicators if ind in code)
-        # if js_count > py_count:
-        #     selected_lang = "javascript"
-        # elif code.startswith("#!/bin/bash") or code.startswith("#!/bin/sh"):
-        if code.startswith("#!/bin/bash") or code.startswith("#!/bin/sh"):
-            selected_lang = "bash"
-
-    # [FUTURE EXTENSION: JAVASCRIPT RUNTIME]
-    # if selected_lang == "javascript":
-    #     return {
-    #         "language": "javascript",
-    #         "fixture_file": "fixture.js",
-    #         "docker_cmd": ["node", "/app/fixture.js"],
-    #         "fallback_image": NODE_FALLBACK_IMAGE,
-    #         "local_exec": ["node"],
-    #     }
-    # elif selected_lang == "bash":
-    if selected_lang == "bash":
-        return {
-            "language": "bash",
-            "fixture_file": "fixture.sh",
-            "docker_cmd": ["bash", "/app/fixture.sh"],
-            "fallback_image": BASH_FALLBACK_IMAGE,
-            "local_exec": ["bash"],
-        }
+    if language == "javascript":
+        patterns = [
+            r"Cannot find module ['\"]([^'\"]+)['\"]",
+            r"ERR_MODULE_NOT_FOUND.*Cannot find package ['\"]([^'\"]+)['\"]",
+        ]
+        for pat in patterns:
+            for match in re.finditer(pat, stderr):
+                raw = match.group(1).strip()
+                if not raw or raw.startswith(".") or raw.startswith("/"):
+                    continue
+                if raw.startswith("@"):
+                    parts = raw.split("/")
+                    pkg = f"{parts[0]}/{parts[1]}" if len(parts) >= 2 else raw
+                else:
+                    pkg = raw.split("/")[0]
+                if pkg.lower() in SECURITY_SENSITIVE_JS_PACKAGES:
+                    continue
+                if pkg not in seen:
+                    seen.add(pkg)
+                    found.append(pkg)
     else:
-        return {
-            "language": "python",
-            "fixture_file": "fixture.py",
-            "docker_cmd": ["python", "/app/fixture.py"],
-            "fallback_image": PYTHON_FALLBACK_IMAGE,
-            "local_exec": [sys.executable],
-        }
+        patterns = [
+            r"ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)['\"]",
+            r"ImportError:\s*No module named ['\"]?([A-Za-z0-9_\.]+)['\"]?",
+        ]
+        for pat in patterns:
+            for match in re.finditer(pat, stderr):
+                top = match.group(1).strip().split(".")[0]
+                if not top or is_security_sensitive_module(top):
+                    continue
+                if top not in seen:
+                    seen.add(top)
+                    found.append(top)
+
+    return found
+
+
+def _extract_mocked_marker(stdout: str) -> Tuple[str, List[str]]:
+    """Strip internal `[VERIFYFIX_MOCKED_MODULES]` marker lines from stdout."""
+    if not stdout or MOCK_MARKER_PREFIX not in stdout:
+        return stdout, []
+
+    mocked: List[str] = []
+    seen = set()
+    kept_lines: List[str] = []
+
+    for line in stdout.splitlines():
+        if line.strip().startswith(MOCK_MARKER_PREFIX):
+            raw = line.strip()[len(MOCK_MARKER_PREFIX):].strip()
+            for item in raw.split(","):
+                name = item.strip()
+                if name and name not in seen:
+                    seen.add(name)
+                    mocked.append(name)
+        else:
+            kept_lines.append(line)
+
+    return "\n".join(kept_lines), mocked
 
 
 def stage_workspace_files(temp_dir: str, workspace_files: Optional[Dict[str, str]] = None) -> int:
     """
-    Materializes repository files and dependencies into the temporary sandbox
-    directory so internal cross-file imports (Python, JS, Bash) resolve naturally.
-    Also injects auto_mock.py and creates __init__.py files for seamless relative imports.
+    Materializes repository files and runtime stub helpers into the temporary
+    sandbox directory so internal cross-file imports resolve naturally.
     """
     staged_count = 0
     norm_temp = os.path.abspath(temp_dir)
+    sandbox_dir = os.path.dirname(__file__)
 
-    # 1. Stage the auto_mock.py engine into temp_dir root
-    auto_mock_src = os.path.join(os.path.dirname(__file__), "auto_mock.py")
-    if os.path.exists(auto_mock_src):
-        try:
-            shutil.copy2(auto_mock_src, os.path.join(temp_dir, "auto_mock.py"))
-        except Exception as e:
-            logger.warning(f"Could not stage auto_mock.py: {e}")
+    for helper_name in ("auto_mock.py", "auto_mock_js.cjs"):
+        helper_src = os.path.join(sandbox_dir, helper_name)
+        if os.path.exists(helper_src):
+            try:
+                shutil.copy2(helper_src, os.path.join(temp_dir, helper_name))
+            except Exception as e:
+                logger.warning(f"Could not stage {helper_name}: {e}")
 
-    # 2. Stage workspace repository files
     if workspace_files:
         for rel_path, content in workspace_files.items():
             if not rel_path or content is None:
@@ -152,8 +165,11 @@ def stage_workspace_files(temp_dir: str, workspace_files: Optional[Dict[str, str
             clean_rel = rel_path.lstrip("/\\")
             dest_path = os.path.abspath(os.path.join(temp_dir, clean_rel))
 
-            # Prevent directory traversal outside temp_dir
-            if not dest_path.startswith(norm_temp):
+            try:
+                is_safe = os.path.commonpath([norm_temp, dest_path]) == norm_temp
+            except ValueError:
+                is_safe = False
+            if not is_safe:
                 logger.warning(f"Skipping dangerous path traversal attempt: {rel_path}")
                 continue
 
@@ -165,8 +181,7 @@ def stage_workspace_files(temp_dir: str, workspace_files: Optional[Dict[str, str
             except Exception as e:
                 logger.warning(f"Failed to stage workspace file '{rel_path}': {e}")
 
-    # 3. Ensure __init__.py exists in all subdirectories containing .py files for relative import support
-    for root, dirs, files in os.walk(temp_dir):
+    for root, _dirs, files in os.walk(temp_dir):
         if any(f.endswith(".py") for f in files) and root != temp_dir:
             init_file = os.path.join(root, "__init__.py")
             if not os.path.exists(init_file):
@@ -181,21 +196,14 @@ def stage_workspace_files(temp_dir: str, workspace_files: Optional[Dict[str, str
 
 
 def _is_docker_available() -> bool:
-    """Check if Docker daemon is running and accessible."""
     try:
-        result = subprocess.run(
-            ["docker", "info"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
+        result = subprocess.run(["docker", "info"], capture_output=True, text=True, timeout=5)
         return result.returncode == 0
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return False
 
 
 def _is_docker_image_available(image_name: str) -> bool:
-    """Check if a specific Docker image is available locally."""
     try:
         result = subprocess.run(
             ["docker", "image", "inspect", image_name],
@@ -208,102 +216,136 @@ def _is_docker_image_available(image_name: str) -> bool:
         return False
 
 
-def _parse_verdict(stdout: str, stderr: str, exit_code: int, timed_out: bool) -> Dict[str, Any]:
-    """
-    Parse the fixture execution output to determine the verdict.
+def _select_docker_image(runtime_info: Dict[str, Any]) -> str:
+    candidates = runtime_info.get("docker_images") or [PYTHON_FALLBACK_IMAGE]
+    for img in candidates:
+        if _is_docker_image_available(img):
+            return img
+    return candidates[-1]
 
-    Returns a SandboxResult dict with:
-        - verdict: VULNERABILITY_CONFIRMED | SECURE | HARNESS_ERROR
-        - stdout: captured stdout
-        - stderr: captured stderr
-        - exit_code: process exit code
-        - timed_out: whether the process timed out
+
+def _parse_verdict(
+    stdout: str,
+    stderr: str,
+    exit_code: int,
+    timed_out: bool,
+    language: str = "python",
+) -> Dict[str, Any]:
     """
+    Parse fixture execution output to determine the verdict:
+    ``VULNERABILITY_CONFIRMED`` | ``SECURE`` | ``INCONCLUSIVE`` | ``HARNESS_ERROR``.
+    """
+    clean_stdout, mocked_modules = _extract_mocked_marker(stdout)
+
     if timed_out:
-        timeout_mode = "Docker" if DOCKER_TIMEOUT_SECONDS > PROCESS_TIMEOUT_SECONDS else "Process"
-        timeout_val = DOCKER_TIMEOUT_SECONDS if timeout_mode == "Docker" else PROCESS_TIMEOUT_SECONDS
         return {
             "verdict": "HARNESS_ERROR",
-            "stdout": stdout,
-            "stderr": f"Fixture timed out after {timeout_val}s. The script took too long to execute. "
-                      f"Consider simplifying the test logic or removing any loops/delays.",
+            "stdout": clean_stdout,
+            "stderr": (
+                f"Fixture timed out after {DOCKER_TIMEOUT_SECONDS}s. The script took too long to execute. "
+                f"Consider simplifying the test logic or removing any loops/delays."
+            ),
             "exit_code": -1,
             "timed_out": True,
+            "mocked_modules": mocked_modules,
+            "missing_modules": [],
         }
 
-    # 1. Parse stdout for explicit verdict markers first (even if exploit caused crash/exit 1)
-    if "[VULNERABILITY_CONFIRMED]" in stdout:
+    if "[VULNERABILITY_CONFIRMED]" in clean_stdout:
         return {
             "verdict": "VULNERABILITY_CONFIRMED",
-            "stdout": stdout,
+            "stdout": clean_stdout,
             "stderr": stderr,
             "exit_code": exit_code,
             "timed_out": False,
+            "mocked_modules": mocked_modules,
+            "missing_modules": [],
         }
-    elif "[SECURE]" in stdout and exit_code == 0:
+
+    if "[INCONCLUSIVE]" in clean_stdout and exit_code == 0:
         return {
-            "verdict": "SECURE",
-            "stdout": stdout,
+            "verdict": "INCONCLUSIVE",
+            "stdout": clean_stdout,
             "stderr": stderr,
             "exit_code": 0,
             "timed_out": False,
+            "mocked_modules": mocked_modules,
+            "missing_modules": [],
         }
 
-    # 2. Non-zero exit code without positive exploit verdict is a harness error
+    if "[SECURE]" in clean_stdout and exit_code == 0:
+        return {
+            "verdict": "SECURE",
+            "stdout": clean_stdout,
+            "stderr": stderr,
+            "exit_code": 0,
+            "timed_out": False,
+            "mocked_modules": mocked_modules,
+            "missing_modules": [],
+        }
+
+    missing = extract_missing_modules(stderr, language=language)
     if exit_code != 0:
         return {
             "verdict": "HARNESS_ERROR",
-            "stdout": stdout,
+            "stdout": clean_stdout,
             "stderr": stderr,
             "exit_code": exit_code,
             "timed_out": False,
+            "mocked_modules": mocked_modules,
+            "missing_modules": missing,
         }
-    else:
-        # Exit 0 but no verdict marker — treat as harness error
-        return {
-            "verdict": "HARNESS_ERROR",
-            "stdout": stdout,
-            "stderr": "Script exited successfully but did not print [VULNERABILITY_CONFIRMED] or [SECURE]. "
-                      "Ensure the script prints the correct verdict marker.",
-            "exit_code": 0,
-            "timed_out": False,
-        }
+
+    return {
+        "verdict": "HARNESS_ERROR",
+        "stdout": clean_stdout,
+        "stderr": (
+            "Script exited successfully but did not print [VULNERABILITY_CONFIRMED], "
+            "[SECURE], or [INCONCLUSIVE]. Ensure the script prints a valid verdict marker."
+        ),
+        "exit_code": 0,
+        "timed_out": False,
+        "mocked_modules": mocked_modules,
+        "missing_modules": missing,
+    }
 
 
 def _run_docker(
     fixture_path: str,
     temp_dir: str,
     runtime_info: Dict[str, Any],
+    mock_allowlist: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Execute fixture inside an isolated Docker container."""
-    # Determine the Docker image: prefer unified multi-runtime, fallback to language-specific image
-    if _is_docker_image_available(SANDBOX_IMAGE_UNIFIED):
-        docker_image = SANDBOX_IMAGE_UNIFIED
-    else:
-        docker_image = runtime_info["fallback_image"]
-
-    logger.info(
-        f"Running {runtime_info['language']} fixture in Docker container "
-        f"({docker_image})..."
-    )
-
-    # Convert Windows paths to Docker-compatible format
+    """Execute fixture inside a hardened, network-isolated ephemeral Docker container."""
+    docker_image = _select_docker_image(runtime_info)
     docker_temp_dir = temp_dir.replace("\\", "/")
+    container_name = f"verifyfix-fixture-{uuid.uuid4().hex[:12]}"
+
+    docker_cmd = list(runtime_info["docker_cmd"])
+    if runtime_info["language"] == "javascript" and mock_allowlist:
+        docker_cmd = ["node", "--require", "/app/auto_mock_js.cjs", "/app/fixture.js"]
 
     cmd = [
         "docker", "run",
-        "--rm",                               # Remove container after exit
-        "--network", "none",                  # No network access
-        "--memory", "256m",                   # Memory limit
-        "--cpus", "0.5",                      # CPU limit
-        "-v", f"{docker_temp_dir}:/app:ro",   # Mount fixture directory read-only
-        "-w", "/app",                         # Run from workspace root
-        "-e", "PYTHONPATH=/app",              # Auto-resolve Python sibling/parent modules
-        "-e", "NODE_PATH=/app:/usr/lib/node_modules:/usr/local/lib/node_modules",  # Auto-resolve Node modules
-        docker_image,
-        *runtime_info["docker_cmd"],
+        "--rm",
+        "--name", container_name,
+        "--network", "none",
+        "--memory", "256m",
+        "--cpus", "0.5",
+        "--pids-limit", "64",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--tmpfs", "/tmp:rw,size=128m",
+        "-v", f"{docker_temp_dir}:/app:ro",
+        "-w", "/app",
+        "-e", "PYTHONPATH=/app",
+        "-e", "NODE_PATH=/app:/usr/lib/node_modules",
     ]
+    if mock_allowlist is not None:
+        cmd.extend(["-e", f"VERIFYFIX_MOCK_ALLOWLIST={','.join(mock_allowlist)}"])
+    cmd.extend([docker_image, *docker_cmd])
 
+    logger.info(f"Running {runtime_info['language']} fixture in Docker ({docker_image})...")
     logger.info(f"Docker command: {' '.join(cmd)}")
 
     timed_out = False
@@ -312,64 +354,66 @@ def _run_docker(
     exit_code = -1
 
     try:
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=DOCKER_TIMEOUT_SECONDS,
-        )
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=DOCKER_TIMEOUT_SECONDS)
         stdout = result.stdout
         stderr = result.stderr
         exit_code = result.returncode
-
-        if exit_code != 0:
-            logger.error(f"Docker exited with code {exit_code}. stderr: {stderr[:500]}")
-        elif stdout:
-            logger.info(f"Docker stdout: {stdout[:200]}")
-
     except subprocess.TimeoutExpired as e:
         timed_out = True
         stdout = e.stdout or "" if hasattr(e, "stdout") and e.stdout else ""
         stderr = e.stderr or "" if hasattr(e, "stderr") and e.stderr else ""
         try:
-            subprocess.run(
-                ["docker", "kill", "verifyfix-fixture"],
-                capture_output=True,
-                timeout=5,
-            )
+            subprocess.run(["docker", "kill", container_name], capture_output=True, timeout=5)
         except Exception:
             pass
 
-    return _parse_verdict(stdout, stderr, exit_code, timed_out)
+    return _parse_verdict(stdout, stderr, exit_code, timed_out, language=runtime_info["language"])
+
+
+def _clean_env(fixture_dir: str, mock_allowlist: Optional[List[str]] = None) -> Dict[str, str]:
+    sensitive = {v.upper() for v in SENSITIVE_ENV_VARS}
+    env = {k: v for k, v in os.environ.items() if k.upper() not in sensitive}
+    env["PYTHONPATH"] = f"{fixture_dir}{os.pathsep}{env.get('PYTHONPATH', '')}"
+    env["NODE_PATH"] = f"{fixture_dir}{os.pathsep}{env.get('NODE_PATH', '')}"
+    if mock_allowlist is not None:
+        env["VERIFYFIX_MOCK_ALLOWLIST"] = ",".join(mock_allowlist)
+    return env
 
 
 def _run_process_sandbox(
     fixture_path: str,
     runtime_info: Dict[str, Any],
+    mock_allowlist: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Execute fixture in a restricted subprocess (Docker fallback)."""
-    logger.info(
-        f"Running {runtime_info['language']} fixture in process sandbox mode "
-        f"(Docker unavailable)..."
-    )
+    """Execute fixture in a restricted subprocess (local dev/CI fallback)."""
+    if not config.ALLOW_UNSAFE_HOST_SANDBOX:
+        return {
+            "verdict": "INCONCLUSIVE",
+            "stdout": "",
+            "stderr": (
+                "Docker is unavailable and ALLOW_UNSAFE_HOST_SANDBOX=false. "
+                "Start Docker to execute generated harnesses safely."
+            ),
+            "exit_code": -1,
+            "timed_out": False,
+            "mocked_modules": [],
+            "missing_modules": [],
+        }
 
-    # Build a cleaned environment — strip all sensitive variables
-    clean_env = {}
-    for key, value in os.environ.items():
-        if key.upper() not in [v.upper() for v in SENSITIVE_ENV_VARS]:
-            clean_env[key] = value
+    logger.info(f"Running {runtime_info['language']} fixture in process sandbox mode (Docker unavailable)...")
 
-    # Set workspace path so local sibling imports resolve
     fixture_dir = os.path.dirname(fixture_path)
-    clean_env["PYTHONPATH"] = f"{fixture_dir}{os.pathsep}{clean_env.get('PYTHONPATH', '')}"
-    clean_env["NODE_PATH"] = f"{fixture_dir}{os.pathsep}{clean_env.get('NODE_PATH', '')}"
+    clean_env = _clean_env(fixture_dir, mock_allowlist=mock_allowlist)
+    exec_cmd = [*runtime_info["local_exec"], fixture_path]
+    if runtime_info["language"] == "javascript" and mock_allowlist:
+        js_hook = os.path.join(fixture_dir, "auto_mock_js.cjs")
+        if os.path.exists(js_hook):
+            exec_cmd = [*runtime_info["local_exec"], "--require", js_hook, fixture_path]
 
     timed_out = False
     stdout = ""
     stderr = ""
     exit_code = -1
-
-    exec_cmd = [*runtime_info["local_exec"], fixture_path]
 
     try:
         result = subprocess.run(
@@ -393,13 +437,15 @@ def _run_process_sandbox(
             ),
             "exit_code": -1,
             "timed_out": False,
+            "mocked_modules": [],
+            "missing_modules": [],
         }
     except subprocess.TimeoutExpired as e:
         timed_out = True
         stdout = e.stdout or "" if hasattr(e, "stdout") and e.stdout else ""
         stderr = e.stderr or "" if hasattr(e, "stderr") and e.stderr else ""
 
-    return _parse_verdict(stdout, stderr, exit_code, timed_out)
+    return _parse_verdict(stdout, stderr, exit_code, timed_out, language=runtime_info["language"])
 
 
 def run_fixture(
@@ -408,43 +454,25 @@ def run_fixture(
     language: Optional[str] = None,
     file_path: Optional[str] = None,
     workspace_files: Optional[Dict[str, str]] = None,
+    mock_allowlist: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """
-    Execute a test fixture in an isolated environment.
-
-    Automatically selects Docker mode if available, otherwise falls back
-    to process sandbox mode. Automatically detects language/runtime (Python,
-    JavaScript/Node.js, or Bash).
-
-    Args:
-        fixture_name: Identifier for the fixture (e.g., "CWE-89_sql_injection").
-        fixture_code: Source code of the fixture to execute.
-        language: Optional language override ("python", "javascript", "bash").
-        file_path: Optional original target file path for automatic extension detection.
-        workspace_files: Optional mapping of relative file paths to contents to stage into the sandbox.
-
-    Returns:
-        SandboxResult dict with verdict, stdout, stderr, exit_code, timed_out.
+    Execute a test fixture in an isolated environment (Docker preferred).
+    Supports Python (with allowlist-scoped auto_mock), JavaScript (with
+    targeted auto_mock_js.cjs on retries), and Bash.
     """
     temp_dir = None
     try:
-        # Detect runtime
         runtime_info = detect_runtime(
             language=language,
             file_path=file_path or fixture_name,
             code=fixture_code,
         )
 
-        # Create temporary directory and write the fixture file
         temp_dir = tempfile.mkdtemp(prefix=f"verifyfix_{fixture_name}_")
-
-        # Materialize entire repository workspace and import dependencies
         stage_workspace_files(temp_dir, workspace_files)
 
-        fixture_filename = runtime_info["fixture_file"]
-        fixture_path = os.path.join(temp_dir, fixture_filename)
-
-        # Prepend auto_mock engine for Python fixtures to handle missing packages, relative imports & exceptions
+        fixture_path = os.path.join(temp_dir, runtime_info["fixture_file"])
         final_code = fixture_code
         if runtime_info["language"] == "python" and "import auto_mock" not in fixture_code:
             final_code = "import auto_mock  # VerifyFix Auto-Mock & Exception Engine\n" + fixture_code
@@ -454,20 +482,17 @@ def run_fixture(
 
         logger.info(
             f"Fixture '{fixture_name}' ({runtime_info['language']}) written to "
-            f"{fixture_path} ({len(fixture_code)} chars)"
+            f"{fixture_path} ({len(fixture_code)} chars, allowlist={mock_allowlist})"
         )
 
-        # Choose execution mode
         if _is_docker_available():
-            logger.info(f"Docker detected — using container isolation for '{fixture_name}'")
-            result = _run_docker(fixture_path, temp_dir, runtime_info)
+            result = _run_docker(fixture_path, temp_dir, runtime_info, mock_allowlist=mock_allowlist)
         else:
-            logger.info(f"Docker not available — using process sandbox for '{fixture_name}'")
-            result = _run_process_sandbox(fixture_path, runtime_info)
+            result = _run_process_sandbox(fixture_path, runtime_info, mock_allowlist=mock_allowlist)
 
         logger.info(
             f"Fixture '{fixture_name}' result: verdict={result['verdict']}, "
-            f"exit_code={result['exit_code']}, timed_out={result['timed_out']}"
+            f"exit_code={result['exit_code']}, mocked={result.get('mocked_modules', [])}"
         )
         return result
 
@@ -479,9 +504,10 @@ def run_fixture(
             "stderr": f"Sandbox runner internal error: {str(e)}",
             "exit_code": -1,
             "timed_out": False,
+            "mocked_modules": [],
+            "missing_modules": [],
         }
     finally:
-        # Clean up temporary directory
         if temp_dir and os.path.exists(temp_dir):
             try:
                 shutil.rmtree(temp_dir)

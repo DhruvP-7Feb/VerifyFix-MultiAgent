@@ -30,27 +30,35 @@ class ChromaService:
             self.use_gemini = False
             logger.warning("No GEMINI_API_KEY found. ChromaDB will fall back to default local sentence-transformers.")
 
-        # Initialize ChromaDB persistent client
+        # Initialize ChromaDB persistent client with separate collections per embedding space
+        # so Gemini (3072-dim) and local fallback (384-dim) never collide or wipe each other.
+        self.client = None
+        self.collection = None
+        self.collection_name = (
+            "threat_intelligence_gemini" if self.use_gemini else "threat_intelligence_local"
+        )
         db_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "chroma_data")
         os.makedirs(db_path, exist_ok=True)
-        
+
         self.client = chromadb.PersistentClient(path=db_path, settings=Settings(allow_reset=True))
-        self.collection_name = "threat_intelligence"
-        
-        # Get or create collection
-        try:
-            self.collection = self.client.get_collection(name=self.collection_name)
-            # We don't know dimensions easily, but next query will fail if wrong.
-            # To be safe for this model switch, let's just delete and recreate it once.
-            self.client.delete_collection(name=self.collection_name)
-        except Exception:
-            pass
-            
+
+        # Get or create persistent collection (do not wipe cached embeddings on startup)
         self.collection = self.client.get_or_create_collection(
             name=self.collection_name,
             metadata={"hnsw:space": "cosine"}
         )
         logger.info(f"ChromaService initialized. Collection: {self.collection_name}. Gemini Embeddings: {self.use_gemini}")
+
+    def reset_collection(self):
+        """Explicitly delete and recreate the collection (e.g. after switching embedding models)."""
+        try:
+            self.client.delete_collection(name=self.collection_name)
+        except Exception:
+            pass
+        self.collection = self.client.get_or_create_collection(
+            name=self.collection_name,
+            metadata={"hnsw:space": "cosine"}
+        )
 
     def _get_embedding(self, text: str) -> List[float]:
         """Generate embedding using Gemini API if available, else return None (let Chroma use default)"""
@@ -73,6 +81,10 @@ class ChromaService:
         Fetch CWE details online and index them into ChromaDB.
         Returns True if successful, False otherwise.
         """
+        if getattr(self, "collection", None) is None:
+            logger.warning(f"ChromaDB collection unavailable; cannot index {cwe_id}.")
+            return False
+
         # Check if it already exists
         existing = self.collection.get(ids=[cwe_id])
         if existing and existing['ids']:
@@ -115,6 +127,10 @@ class ChromaService:
         """
         Search the vector database for relevant threat intelligence context.
         """
+        if getattr(self, "collection", None) is None:
+            logger.warning("ChromaDB collection unavailable; returning empty RAG results.")
+            return []
+
         try:
             embedding = self._get_embedding(query_text)
             

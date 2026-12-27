@@ -2,7 +2,7 @@ import io
 import datetime
 from typing import Dict, Any
 from docx import Document
-from docx.shared import Pt, RGBColor, Inches
+from docx.shared import Pt
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 
 def generate_docx_report(state: Dict[str, Any]) -> io.BytesIO:
@@ -78,7 +78,7 @@ def generate_docx_report(state: Dict[str, Any]) -> io.BytesIO:
 
     retry_count = state.get("retry_count", summary_data.get("retry_count", 0))
     
-    exec_p = doc.add_paragraph(
+    doc.add_paragraph(
         f"VerifyFix performed an automated security analysis on {repo_owner}/{repo_name}. "
         f"The Discovery Agent identified {total_candidates} candidate vulnerabilities. "
         f"The Critic Agent pruned {pruned_count} false positives. "
@@ -142,6 +142,12 @@ def generate_docx_report(state: Dict[str, Any]) -> io.BytesIO:
         for run in proof_p.runs:
             run.font.name = 'Courier New'
             run.font.size = Pt(9)
+
+        mocked_deps = rem.get("mocked_modules") or []
+        if mocked_deps:
+            mock_p = doc.add_paragraph()
+            mock_p.add_run("Mocked Dependencies (non-security stubs): ").bold = True
+            mock_p.add_run(", ".join(mocked_deps))
             
         # Patch Diff
         doc.add_heading("Recommended Patch (Git Diff)", level=3)

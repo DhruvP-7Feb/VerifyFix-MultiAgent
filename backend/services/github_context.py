@@ -31,8 +31,8 @@ TRUNCATION_MARKER = "\n\n# ... [TRUNCATED — file exceeds 50KB limit] ...\n"
 
 # File extensions we care about for vulnerability analysis
 ANALYZABLE_EXTENSIONS = {
-    ".py", ".js", ".ts", ".jsx", ".tsx", ".java", ".go", ".rb", ".php",
-    ".c", ".cpp", ".h", ".cs", ".rs", ".swift", ".kt", ".scala",
+    ".py", ".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".java", ".go", ".rb", ".php",
+    ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".cs", ".rs", ".swift", ".kt", ".scala",
     ".sql", ".yaml", ".yml", ".json", ".xml", ".toml", ".cfg", ".ini", ".env",
 }
 
@@ -444,10 +444,13 @@ def resolve_js_imports(file_content: str, file_path: str, repo_files: List[str])
             resolved,
             f"{resolved}.py",
             f"{resolved}.js",
-            f"{resolved}.ts",
             f"{resolved}.jsx",
+            f"{resolved}.mjs",
+            f"{resolved}.cjs",
+            f"{resolved}.ts",
             f"{resolved}.tsx",
             f"{resolved}/index.js",
+            f"{resolved}/index.mjs",
             f"{resolved}/index.ts",
             f"{resolved}/index.tsx",
         ]
@@ -604,7 +607,7 @@ def build_full_context(
             for ld in local_deps:
                 if ld not in deps:
                     deps.append(ld)
-        elif ext in {".js", ".ts", ".jsx", ".tsx"}:
+        elif ext in {".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx"}:
             deps = resolve_js_imports(content, filepath, repo_files)
 
         for dep in deps:
