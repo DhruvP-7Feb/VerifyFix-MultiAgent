@@ -170,29 +170,7 @@ python -m venv venv
 pip install -r requirements.txt
 ```
 
-Copy `backend/.env.example` to `backend/.env` and fill in your values:
-
-```env
-PORT=5000
-FLASK_DEBUG=True
-FLASK_SECRET_KEY=change-this-secret-key
-GEMINI_API_KEY=your_gemini_api_key_here
-CORS_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
-
-DATABASE_URL=postgresql+psycopg://verifyfix:verifyfix@localhost:5433/verifyfix
-ALLOW_DB_FALLBACK=false
-
-JWT_SECRET_KEY=change-this-to-a-long-random-jwt-secret
-JWT_ACCESS_EXPIRES_MINUTES=30
-JWT_REFRESH_EXPIRES_DAYS=7
-# Generate with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-TOKEN_ENCRYPTION_KEY=your_fernet_key_here
-ALLOW_DEMO_AUTH=true
-COOKIE_SECURE=false
-COOKIE_SAMESITE=Lax
-
-ALLOW_UNSAFE_HOST_SANDBOX=true
-```
+Copy `backend/.env.example` to `backend/.env` and fill in your environment variables (database URL, Gemini API key, JWT secret, and Fernet encryption key).
 
 Apply database migrations:
 
